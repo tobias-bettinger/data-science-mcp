@@ -12,7 +12,7 @@ from data_science_mcp.store import Store
 from data_science_mcp.apps.explorer import explorer_app
 from data_science_mcp.apps.shap_app import shap_app
 from data_science_mcp.apps.visualize import visualize_app
-from data_science_mcp.tools import exploration, loading, preparation, shap_analysis, training
+from data_science_mcp.tools import exploration, loading, preparation, shap_analysis, sql, training
 
 REDIS_URL = os.environ.get("REDIS_URL", "redis://localhost:6379/0")
 
@@ -299,6 +299,29 @@ async def value_counts(dataset: str, column: str, top_n: int = 30) -> str:
     """
     store, session_id = await _get_deps()
     return await exploration.value_counts(store, session_id, dataset, column, top_n)
+
+
+@mcp.tool
+async def sql_query(query: str = "", save_as: str = "", limit: int = 100) -> str:
+    """Run a read-only SQL query across ALL loaded datasets — the most flexible way
+    to filter, aggregate, group, and JOIN across sheets/datasets in one step.
+
+    Each loaded dataset is exposed as a table named after the dataset. Only
+    read-only SELECT queries are permitted. Call with an empty query to list the
+    available tables and their schema first.
+
+    Args:
+        query: SQL SELECT statement, e.g.
+               "SELECT Region, AVG(Umsatz) AS avg_umsatz FROM firma GROUP BY Region".
+               Quote table/column names containing spaces with double quotes.
+               Empty query returns the schema of all available tables.
+        save_as: Optional name to store the query result as a new dataset
+                 (chain into explore_dataset/visualize).
+        limit: Max rows in the returned preview (default: 100). The full result is
+               saved when save_as is set.
+    """
+    store, session_id = await _get_deps()
+    return await sql.sql_query(store, session_id, query, save_as=save_as, limit=limit)
 
 
 @mcp.tool
