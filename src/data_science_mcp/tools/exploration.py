@@ -1,5 +1,7 @@
 """Data exploration tools — statistics, missing values, outliers, correlations, patterns."""
 
+import warnings
+
 import numpy as np
 import pandas as pd
 
@@ -11,8 +13,14 @@ from data_science_mcp.utils.formatting import format_result, truncate_list
 async def describe(store: Store, session_id: str, dataset: str) -> str:
     """Summary statistics for a dataset: dtypes, shape, memory, per-column stats."""
     df = await store.load_dataset(session_id, dataset)
-    numeric_desc = df.describe(include="number")
-    categorical_desc = df.describe(include=["object", "category"])
+    try:
+        numeric_desc = df.describe(include="number")
+    except ValueError:
+        numeric_desc = pd.DataFrame()
+    try:
+        categorical_desc = df.describe(include=["object", "category", "string"])
+    except ValueError:
+        categorical_desc = pd.DataFrame()
 
     result = {
         "dataset": dataset,
@@ -234,7 +242,7 @@ async def detect_patterns(store: Store, session_id: str, dataset: str) -> str:
             continue
 
         # High cardinality categoricals
-        if series.dtype == "object" and n_unique > 100:
+        if pd.api.types.is_string_dtype(series) and n_unique > 100:
             findings.append({
                 "type": "high_cardinality_categorical",
                 "column": col,
@@ -243,21 +251,20 @@ async def detect_patterns(store: Store, session_id: str, dataset: str) -> str:
             })
 
         # Potential dates stored as strings
-        if series.dtype == "object" and n_unique > 10:
+        if pd.api.types.is_string_dtype(series) and n_unique > 10:
             sample = series.dropna().head(20)
-            try:
-                parsed = pd.to_datetime(sample, infer_datetime_format=True)
-                if parsed.notna().all():
-                    findings.append({
-                        "type": "potential_date_column",
-                        "column": col,
-                        "sample": sample.head(3).tolist(),
-                    })
-            except (ValueError, TypeError):
-                pass
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")  # silence per-element format inference notices
+                parsed = pd.to_datetime(sample, errors="coerce")
+            if len(parsed) > 0 and parsed.notna().all():
+                findings.append({
+                    "type": "potential_date_column",
+                    "column": col,
+                    "sample": sample.head(3).tolist(),
+                })
 
         # Potential numeric stored as string
-        if series.dtype == "object":
+        if pd.api.types.is_string_dtype(series):
             sample = series.dropna().head(50)
             try:
                 pd.to_numeric(sample)

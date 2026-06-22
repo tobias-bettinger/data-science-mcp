@@ -4,7 +4,7 @@ version = "0.1.0"
 description = "MCP server exposing data science workflows as tools for LLMs"
 requires-python = ">=3.11"
 dependencies = [
-    "fastmcp>=2.0.0",
+    "fastmcp[apps]>=2.0.0",
     "redis>=5.0.0",
     "pandas>=2.2.0",
     "openpyxl>=3.1.0",

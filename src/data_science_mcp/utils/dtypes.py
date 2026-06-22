@@ -29,7 +29,7 @@ def build_column_summary(df: pd.DataFrame) -> list[dict]:
 
 def detect_task_type(series: pd.Series) -> str:
     """Detect whether target column is classification or regression."""
-    if series.dtype == "object" or series.dtype.name == "category":
+    if pd.api.types.is_string_dtype(series) or series.dtype.name == "category":
         return "classification"
     n_unique = series.nunique()
     if n_unique <= 20 and n_unique / len(series) < 0.05:

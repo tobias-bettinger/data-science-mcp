@@ -17,15 +17,43 @@ from sklearn.preprocessing import LabelEncoder, OrdinalEncoder
 from sklearn.impute import SimpleImputer
 
 from data_science_mcp.store import Store
+from data_science_mcp.utils.diagnosis import NA_MARKERS
 from data_science_mcp.utils.dtypes import detect_task_type
 from data_science_mcp.utils.formatting import format_result
+
+
+def _coerce_numeric_columns(df: pd.DataFrame, exclude: str = "") -> pd.DataFrame:
+    """Try to convert string columns that contain mostly numeric values.
+
+    Handles common statistical markers like '.', '-', '...' by replacing them with NaN.
+    """
+    df = df.copy()
+    for col in df.columns:
+        if col == exclude:
+            continue
+        if not pd.api.types.is_string_dtype(df[col]):
+            continue
+        cleaned = df[col].copy()
+        cleaned = cleaned.replace(NA_MARKERS, np.nan)
+        # Strip whitespace
+        cleaned = cleaned.where(cleaned.isna(), cleaned.str.strip())
+        try:
+            converted = pd.to_numeric(cleaned, errors="coerce")
+            # Accept if at least 50% of non-null values converted successfully
+            original_non_null = cleaned.notna().sum()
+            converted_non_null = converted.notna().sum()
+            if original_non_null > 0 and converted_non_null / original_non_null >= 0.5:
+                df[col] = converted
+        except (ValueError, TypeError):
+            pass
+    return df
 
 
 def _build_preprocessor(df: pd.DataFrame, target_col: str) -> tuple[ColumnTransformer, list[str]]:
     """Build a preprocessing pipeline for features."""
     feature_cols = [c for c in df.columns if c != target_col]
     numeric_cols = df[feature_cols].select_dtypes(include="number").columns.tolist()
-    categorical_cols = df[feature_cols].select_dtypes(include=["object", "category"]).columns.tolist()
+    categorical_cols = df[feature_cols].select_dtypes(include=["object", "category", "string"]).columns.tolist()
 
     transformers = []
     if numeric_cols:
@@ -65,6 +93,23 @@ async def train_xgboost(
     if target_column not in df.columns:
         return format_result({"error": f"Target column '{target_column}' not found"})
 
+    # Coerce string columns that are actually numeric
+    df = _coerce_numeric_columns(df, exclude=target_column)
+
+    # Coerce target column separately
+    if pd.api.types.is_string_dtype(df[target_column]):
+        target_cleaned = df[target_column].replace(NA_MARKERS, np.nan)
+        target_numeric = pd.to_numeric(target_cleaned.str.strip(), errors="coerce")
+        non_null_ratio = target_numeric.notna().sum() / target_cleaned.notna().sum() if target_cleaned.notna().sum() > 0 else 0
+        if non_null_ratio >= 0.5:
+            df[target_column] = target_numeric
+
+    # Drop rows where target is NaN
+    target_nulls = df[target_column].isna().sum()
+    df = df.dropna(subset=[target_column]).reset_index(drop=True)
+    if len(df) == 0:
+        return format_result({"error": f"No valid rows remaining after dropping NaN targets"})
+
     # Detect task type
     if task == "auto":
         task = detect_task_type(df[target_column])
@@ -72,11 +117,11 @@ async def train_xgboost(
     # Prepare target
     y = df[target_column].copy()
     label_encoder = None
-    if task == "classification" and y.dtype == "object":
+    if task == "classification" and pd.api.types.is_string_dtype(y):
         label_encoder = LabelEncoder()
         y = pd.Series(label_encoder.fit_transform(y.astype(str)), index=y.index)
 
-    # Build preprocessor
+    # Build preprocessor (uses coerced dtypes)
     preprocessor, feature_names = _build_preprocessor(df, target_column)
 
     # Split
@@ -179,7 +224,7 @@ async def train_xgboost(
         session_id, "model_test_data", name, serialize_object(test_data)
     )
 
-    return format_result({
+    result = {
         "status": "trained",
         "model_name": name,
         "task": task,
@@ -187,7 +232,10 @@ async def train_xgboost(
         "feature_importance": feature_importance,
         "train_rows": len(X_train),
         "test_rows": len(X_test),
-    })
+    }
+    if target_nulls > 0:
+        result["rows_dropped_nan_target"] = int(target_nulls)
+    return format_result(result)
 
 
 async def list_models(store: Store, session_id: str) -> str:

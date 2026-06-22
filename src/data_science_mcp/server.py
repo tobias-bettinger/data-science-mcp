@@ -1,41 +1,117 @@
 """MCP server for data science workflows."""
 
+import hashlib
 import os
 
 import redis.asyncio as redis
-from fastmcp import FastMCP
+from fastmcp import Context, FastMCP
+from fastmcp.server.dependencies import get_access_token
 
 from data_science_mcp.session import SessionManager
 from data_science_mcp.store import Store
-from data_science_mcp.tools import exploration, loading, shap_analysis, training
+from data_science_mcp.apps.explorer import explorer_app
+from data_science_mcp.apps.shap_app import shap_app
+from data_science_mcp.apps.visualize import visualize_app
+from data_science_mcp.tools import exploration, loading, preparation, shap_analysis, training
 
 REDIS_URL = os.environ.get("REDIS_URL", "redis://localhost:6379/0")
 
+
+def _build_auth():
+    """Build a JWT auth provider from env vars, or None for local/dev runs.
+
+    Set ``MCP_JWKS_URI`` (and optionally ``MCP_JWT_ISSUER`` / ``MCP_JWT_AUDIENCE``)
+    to enable token verification. When unset, the server runs unauthenticated and
+    all requests fall back to a shared ``local-dev`` scope.
+    """
+    jwks_uri = os.environ.get("MCP_JWKS_URI")
+    if not jwks_uri:
+        return None
+    from fastmcp.server.auth.providers.jwt import JWTVerifier
+
+    return JWTVerifier(
+        jwks_uri=jwks_uri,
+        issuer=os.environ.get("MCP_JWT_ISSUER"),
+        audience=os.environ.get("MCP_JWT_AUDIENCE"),
+    )
+
+
+_auth = _build_auth()
+_AUTH_ENABLED = _auth is not None
+
 mcp = FastMCP(
     name="data-science-mcp",
+    auth=_auth,
     instructions=(
         "Use this server to perform data science tasks. Start by loading a dataset, "
         "then explore it, train a model, and analyze results with SHAP. "
-        "A session is created automatically on first use. All data is scoped to the session."
+        "A session is created automatically on first use. All data is scoped to the session.\n\n"
+        "IMPORTANT — Visual tools:\n"
+        "- `explore_dataset`: Full interactive dashboard (metrics, columns, distributions, "
+        "missing values, correlations). Use for initial exploration.\n"
+        "- `visualize`: Flexible single chart. YOU choose the best chart_type and columns "
+        "based on the user's question. Supported types: bar, histogram, pie, scatter, "
+        "line, area, table, metric. Both tools accept a `file_path` to auto-load data.\n"
+        "- `shap_dashboard`: Interactive SHAP analysis after training a model. Shows feature "
+        "importance, per-feature effect scatter plots, waterfall instance explanations, "
+        "and interaction analysis. Use instead of text-based shap_summary/shap_feature_detail.\n"
+        "Prefer these visual tools over text-based equivalents unless the user explicitly "
+        "asks for raw text output."
     ),
 )
 
-# --- Global state initialized on first tool call ---
+# ── Interactive UI Apps ────────────────────────────────────────────
+mcp.add_provider(explorer_app)
+mcp.add_provider(shap_app)
+mcp.add_provider(visualize_app)
+
+# --- Shared, stateless singletons (no per-user state lives here) ---
 _redis_client: redis.Redis | None = None
 _session_mgr: SessionManager | None = None
 _store: Store | None = None
-_session_id: str | None = None
 
 
-async def _get_deps() -> tuple[Store, str]:
-    """Lazily initialize Redis connection, session manager, store, and session."""
-    global _redis_client, _session_mgr, _store, _session_id
+async def _get_store() -> Store:
+    """Lazily initialize the shared Redis connection, session manager, and store.
+
+    These are stateless connection holders shared across all users. Per-user data
+    isolation is provided entirely by the scope key (see ``_resolve_scope``).
+    """
+    global _redis_client, _session_mgr, _store
     if _store is None:
         _redis_client = redis.from_url(REDIS_URL, decode_responses=False)
         _session_mgr = SessionManager(_redis_client)
         _store = Store(_session_mgr)
-        _session_id = _session_mgr.create_session()
-    return _store, _session_id
+    return _store
+
+
+def _resolve_scope() -> str:
+    """Derive the per-user data-isolation key from the authenticated token.
+
+    The returned key scopes every Redis entry (``session:{scope}:...``), so two
+    different users never share datasets or models. Falls back to a shared
+    ``local-dev`` scope only when no auth provider is configured, or when
+    ``DEV_NO_AUTH=1`` is set explicitly.
+    """
+    if os.environ.get("DEV_NO_AUTH") == "1":
+        return "local-dev"
+    token = get_access_token()
+    if token is None:
+        if not _AUTH_ENABLED:
+            return "local-dev"
+        raise PermissionError("Unauthenticated request — a valid access token is required")
+    claims = token.claims or {}
+    # Stable end-user identity. Entra/Azure AD: oid (+ tid for tenant isolation).
+    user_id = claims.get("oid") or claims.get("sub")
+    if not user_id:
+        raise PermissionError("Access token is missing a user identity claim (oid/sub)")
+    tenant = claims.get("tid", "")
+    return hashlib.sha256(f"{tenant}:{user_id}".encode()).hexdigest()[:32]
+
+
+async def _get_deps() -> tuple[Store, str]:
+    """Return the shared store plus the current request's per-user scope key."""
+    return await _get_store(), _resolve_scope()
 
 
 # ── Data Loading Tools ──────────────────────────────────────────────
@@ -45,25 +121,28 @@ async def _get_deps() -> tuple[Store, str]:
 async def load_csv(
     name: str,
     file_path: str,
-    separator: str = ",",
+    ctx: Context,
+    separator: str = "auto",
     encoding: str = "utf-8",
 ) -> str:
-    """Load a CSV file as a named dataset.
+    """Load a CSV file as a named dataset. Auto-detects separator and header rows.
+    Asks for confirmation if structural issues are found.
 
     Args:
         name: Name to assign to the dataset (used to reference it later).
         file_path: Path to the CSV file on disk.
-        separator: Column separator character (default: comma).
+        separator: Column separator character (default: auto-detect).
         encoding: File encoding (default: utf-8).
     """
     store, session_id = await _get_deps()
-    return await loading.load_csv(store, session_id, name, file_path, separator, encoding)
+    return await loading.load_csv(store, session_id, name, file_path, separator, encoding, ctx)
 
 
 @mcp.tool
 async def load_json(
     name: str,
     file_path: str,
+    ctx: Context,
     orient: str = "records",
 ) -> str:
     """Load a JSON file as a named dataset.
@@ -74,13 +153,14 @@ async def load_json(
         orient: pandas JSON orientation (records, columns, index, split, values).
     """
     store, session_id = await _get_deps()
-    return await loading.load_json(store, session_id, name, file_path, orient)
+    return await loading.load_json(store, session_id, name, file_path, orient, ctx)
 
 
 @mcp.tool
 async def load_excel(
     name: str,
     file_path: str,
+    ctx: Context,
     sheet: str = "0",
 ) -> str:
     """Load an Excel file as a named dataset.
@@ -96,7 +176,20 @@ async def load_excel(
         sheet_parsed: str | int = int(sheet)
     except ValueError:
         sheet_parsed = sheet
-    return await loading.load_excel(store, session_id, name, file_path, sheet_parsed)
+    return await loading.load_excel(store, session_id, name, file_path, sheet_parsed, ctx)
+
+
+@mcp.tool
+async def list_excel_sheets(file_path: str) -> str:
+    """List the sheets in an Excel workbook with their column headers, without loading.
+
+    Use this first for unfamiliar/multi-sheet Excel files to decide which sheet to load.
+
+    Args:
+        file_path: Path to the Excel file on disk.
+    """
+    await _get_deps()  # enforce auth / scope resolution
+    return await loading.list_excel_sheets(file_path)
 
 
 @mcp.tool
@@ -115,6 +208,22 @@ async def drop_dataset(name: str) -> str:
     """
     store, session_id = await _get_deps()
     return await loading.drop_dataset(store, session_id, name)
+
+
+# ── Data Preparation Tools ─────────────────────────────────────────
+
+
+@mcp.tool
+async def prepare_dataset(dataset: str, ctx: Context) -> str:
+    """Interactively clean and prepare a dataset. Detects issues and asks for
+    confirmation before applying fixes: NA marker replacement, type conversion,
+    empty column/row removal.
+
+    Args:
+        dataset: Name of the loaded dataset to prepare.
+    """
+    store, session_id = await _get_deps()
+    return await preparation.prepare_dataset(store, session_id, dataset, ctx)
 
 
 # ── Data Exploration Tools ──────────────────────────────────────────
@@ -689,7 +798,15 @@ Present as a prioritized action list with expected impact (high / medium / low).
 
 
 def main():
-    mcp.run(transport="stdio")
+    transport = os.environ.get("MCP_TRANSPORT", "stdio")
+    if transport == "stdio":
+        mcp.run(transport="stdio")
+    else:
+        mcp.run(
+            transport=transport,
+            host=os.environ.get("MCP_HOST", "127.0.0.1"),
+            port=int(os.environ.get("MCP_PORT", "8000")),
+        )
 
 
 if __name__ == "__main__":
