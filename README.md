@@ -1,6 +1,6 @@
 # Data Science MCP Server
 
-An MCP server that exposes data science workflows as tools for LLMs. Built on [FastMCP](https://github.com/prefecthq/fastmcp), it enables an LLM to load datasets, explore data quality, train XGBoost models, and perform SHAP-based root cause analysis — all through natural language.
+An MCP server that exposes data science workflows as tools for LLMs. Built on [FastMCP](https://github.com/prefecthq/fastmcp), it enables an LLM to load CSV/JSON/Excel files, explore them with SQL and interactive dashboards, clean and prepare data, train XGBoost models, and perform SHAP-based root cause analysis — all through natural language.
 
 ## Architecture
 
@@ -8,12 +8,13 @@ An MCP server that exposes data science workflows as tools for LLMs. Built on [F
                   +-----------+
   LLM Client ---->| MCP Server|----> Redis (session state)
   (Claude, etc.)  | (FastMCP) |      - Datasets (parquet)
-                  +-----------+      - Models (pickle)
-                   20 tools          - SHAP values (pickle)
-                   4 tool groups     - Metadata (JSON)
+   auth token --->|  + auth   |      - Models (pickle)
+                  +-----------+      - SHAP values (pickle)
+                   26 tools          - Metadata (JSON)
+                   + UI apps         scoped per user
 ```
 
-**Session management:** Each server instance creates a session on first use. All artifacts (datasets, models, SHAP results) are stored in Redis, scoped to the session with a 2-hour TTL. Sessions can be extended via the `refresh_session` tool.
+**Per-user isolation:** All artifacts (datasets, models, SHAP results) are stored in Redis, scoped to a key derived from the authenticated user's identity, with a 2-hour TTL. Two users never share data. When the server runs unauthenticated (local/dev), everything falls back to a shared `local-dev` scope. The TTL can be extended via the `refresh_session` tool. See [Deployment](#deployment) for hosted vs. local modes.
 
 **Dataset size limit:** 500 MB per dataset (serialized).
 
@@ -32,15 +33,38 @@ uv sync
 # 2. Start Redis
 docker compose up -d redis
 
-# 3. Run the MCP server (stdio transport)
+# 3. Run the MCP server (stdio transport, local/dev — no auth)
+DEV_NO_AUTH=1 uv run data-science-mcp
+```
+
+## Deployment
+
+The server supports two modes:
+
+**Local / dev (stdio, no auth)** — one process per client; all requests use a shared `local-dev` scope. Set `DEV_NO_AUTH=1` (or simply leave the auth variables unset).
+
+**Hosted (HTTP, multi-user)** — one process serves many authenticated users. Configure a JWT verifier; each request is scoped to the token's user identity (`oid`/`sub`, plus `tid` for tenant isolation). Requests without a valid token are rejected.
+
+```bash
+MCP_TRANSPORT=http MCP_HOST=0.0.0.0 MCP_PORT=8000 \
+MCP_JWKS_URI=https://login.microsoftonline.com/<tenant>/discovery/v2.0/keys \
+MCP_JWT_ISSUER=https://login.microsoftonline.com/<tenant>/v2.0 \
+MCP_JWT_AUDIENCE=api://<your-app-id> \
 uv run data-science-mcp
 ```
 
 ### Configuration
 
-| Environment variable | Default                    | Description              |
-|----------------------|----------------------------|--------------------------|
-| `REDIS_URL`          | `redis://localhost:6379/0` | Redis connection URL     |
+| Environment variable | Default                    | Description                                        |
+|----------------------|----------------------------|----------------------------------------------------|
+| `REDIS_URL`          | `redis://localhost:6379/0` | Redis connection URL                               |
+| `MCP_TRANSPORT`      | `stdio`                    | Transport: `stdio` or `http`                       |
+| `MCP_HOST`           | `127.0.0.1`                | Bind host (HTTP transport)                          |
+| `MCP_PORT`           | `8000`                     | Bind port (HTTP transport)                          |
+| `MCP_JWKS_URI`       | _(unset)_                  | JWKS URL of the identity provider; enables auth     |
+| `MCP_JWT_ISSUER`     | _(unset)_                  | Expected token issuer                               |
+| `MCP_JWT_AUDIENCE`   | _(unset)_                  | Expected token audience                             |
+| `DEV_NO_AUTH`        | _(unset)_                  | Set to `1` to force the shared `local-dev` scope    |
 
 ## Tools Reference
 
@@ -50,9 +74,16 @@ uv run data-science-mcp
 |----------------|--------------------------------------------------|---------------------------------------------|
 | `load_csv`     | Load a CSV file as a named dataset               | `name`, `file_path`, `separator`, `encoding` |
 | `load_json`    | Load a JSON file as a named dataset              | `name`, `file_path`, `orient`                |
-| `load_excel`   | Load an Excel file as a named dataset            | `name`, `file_path`, `sheet`                 |
+| `load_excel`   | Load an Excel file as a named dataset (reports other sheets) | `name`, `file_path`, `sheet`      |
+| `list_excel_sheets` | List the sheets in an Excel workbook with their columns, without loading | `file_path`             |
 | `list_datasets`| List all loaded datasets in the session          | —                                            |
 | `drop_dataset` | Remove a dataset from the session                | `name`                                       |
+
+### Data Preparation
+
+| Tool              | Description                                                                 | Key parameters |
+|-------------------|-----------------------------------------------------------------------------|----------------|
+| `prepare_dataset` | Interactively clean a dataset: replace NA markers, convert numeric-looking text, drop empty/unnamed columns and excessively-null rows. Asks for confirmation via elicitation (auto-accepts sensible defaults when the client doesn't support it). | `dataset` |
 
 ### Data Exploration
 
@@ -64,6 +95,9 @@ uv run data-science-mcp
 | `correlations`    | Correlation matrix, strong pairs above a threshold                          | `dataset`, `method`, `min_abs_correlation` |
 | `value_counts`    | Value distribution for a single column                                      | `dataset`, `column`, `top_n`        |
 | `detect_patterns` | Auto-detect: constant columns, high-cardinality categoricals, potential date/numeric strings, duplicates, class imbalance | `dataset`   |
+| `sql_query`       | Run a **read-only** SQL query across all loaded datasets (each dataset is a table). Filter, aggregate, group, and JOIN across sheets in one statement; optionally save the result as a new dataset. Empty query returns the schema. | `query`, `save_as`, `limit` |
+
+`sql_query` is the most flexible exploration tool: every loaded dataset is registered as a table in a per-request in-memory SQLite database (built from the user's Redis-scoped data, never persisted). The connection is locked to read-only via a SQLite authorizer — `INSERT`/`UPDATE`/`DROP`/`ATTACH` are denied.
 
 ### Model Training
 
@@ -108,11 +142,23 @@ group_b: "US"
 
 Both modes return a ranked list of features with SHAP differences and feature value comparisons between groups.
 
+### Visual / Interactive Apps
+
+These return interactive UI dashboards (FastMCP apps) instead of plain text. Each can auto-load and prepare a file via an optional `file_path`. Prefer them over the text-based equivalents for exploration.
+
+| Tool              | Description                                                                          | Key parameters                         |
+|-------------------|-------------------------------------------------------------------------------------|----------------------------------------|
+| `explore_dataset` | Full dashboard: metrics, column table, distributions, missing values, correlations  | `dataset`, `file_path`                 |
+| `visualize`       | Single flexible chart — the LLM picks the type and columns                            | `dataset`, `chart_type`, `columns`, `group_by`, `aggregation` |
+| `shap_dashboard`  | Interactive SHAP analysis: importance, per-feature effects, waterfall, interactions  | `model_name`                           |
+
+`visualize` supports: `bar`, `histogram`, `pie`, `scatter`, `line`, `area`, `table`, `metric`.
+
 ### Session Management
 
 | Tool              | Description                                |
 |-------------------|--------------------------------------------|
-| `refresh_session` | Extend session TTL by 2 hours              |
+| `refresh_session` | Extend the session TTL by 2 hours          |
 
 ## Prompts
 
@@ -187,7 +233,8 @@ Add to your Claude Desktop config (`~/Library/Application Support/Claude/claude_
       "command": "uv",
       "args": ["run", "--directory", "/path/to/data_science_mcp", "data-science-mcp"],
       "env": {
-        "REDIS_URL": "redis://localhost:6379/0"
+        "REDIS_URL": "redis://localhost:6379/0",
+        "DEV_NO_AUTH": "1"
       }
     }
   }
@@ -205,7 +252,8 @@ Add to your Claude Code settings (`.claude/settings.json`):
       "command": "uv",
       "args": ["run", "--directory", "/path/to/data_science_mcp", "data-science-mcp"],
       "env": {
-        "REDIS_URL": "redis://localhost:6379/0"
+        "REDIS_URL": "redis://localhost:6379/0",
+        "DEV_NO_AUTH": "1"
       }
     }
   }
@@ -262,17 +310,26 @@ uv run fastmcp run src/data_science_mcp/server.py:mcp
 
 ```
 src/data_science_mcp/
-    server.py              MCP server, tool registration (FastMCP)
-    session.py             Session lifecycle, Redis key scoping, TTL
+    server.py              MCP server, tool registration, auth + scope resolution
+    session.py             Redis key scoping, TTL
     store.py               Redis-backed storage for datasets, models, SHAP
     tools/
-        loading.py         load_csv, load_json, load_excel, list/drop
+        loading.py         load_csv/json/excel, list_excel_sheets, list/drop
+        preparation.py     Interactive dataset cleaning (elicitations)
         exploration.py     describe, missing_values, outliers, correlations, patterns
+        sql.py             Read-only SQL across datasets (in-memory SQLite)
         training.py        XGBoost training, prediction, auto-preprocessing
         shap_analysis.py   SHAP summary, detail, interactions, root cause
+    apps/
+        explorer.py        explore_dataset dashboard
+        visualize.py       visualize flexible-chart app
+        shap_app.py        shap_dashboard app
+        theme.py           Shared chart theme/palette
     utils/
         serialization.py   Parquet/pickle/JSON serialization helpers
         dtypes.py          Dtype detection, task type inference
+        diagnosis.py       CSV structure + DataFrame quality diagnosis
+        elicitation.py     Elicitation helper with graceful fallback
         formatting.py      JSON formatting for LLM-readable output
 docker-compose.yml         Redis sidecar + MCP server container
 Dockerfile                 Container build for the MCP server
